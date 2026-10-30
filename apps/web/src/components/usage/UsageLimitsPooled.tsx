@@ -4,6 +4,8 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
+  formatLimitAmount,
+  limitAmount,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -153,6 +155,7 @@ function SegmentPopover({
   const gt = useGT();
   const m = useMessages();
   const remaining = remainingPercent(window);
+  const amount = limitAmount(window);
   const timeLeft = paceRemainingPercent(window, now);
   const resetsIn = formatResetsIn(window, now, m, "in");
   const where =
@@ -199,7 +202,9 @@ function SegmentPopover({
         ) : null}
       </div>
       <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
-        <Row label={gt({ context: "remaining usage" })`Left`}>{remaining}%</Row>
+        <Row label={gt({ context: "remaining usage" })`Left`}>
+          {remaining}%{amount ? ` · ${formatLimitAmount(amount)}` : ""}
+        </Row>
         {window.resetsAt ? (
           <Row label={gt({ context: "when the usage window resets" })`Resets`}>
             {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now, undefined, m)}
@@ -627,6 +632,11 @@ function PoolWindowCard({
             {pool.pace ? <PaceIcon pace={pool.pace} /> : null}
           </span>
         </span>
+        {pool.amount ? (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            {formatLimitAmount(pool.amount)}
+          </span>
+        ) : null}
         {nextRefill && pool.columns.length > 1 ? (
           <span className="text-xs text-muted-foreground tabular-nums">
             <T context="usage limit refill">
