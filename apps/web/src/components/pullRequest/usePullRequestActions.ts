@@ -261,8 +261,12 @@ export function usePullRequestActionRunner({
   const pendingAction = actionKey === null ? null : (pendingActions.get(actionKey) ?? null);
   const actionPending = pendingAction !== null;
 
-  const perform = async (action: PullRequestAction, method?: PullRequestMergeMethod) => {
-    if (actionKey === null || reference === null || pendingRef.current.has(actionKey)) return;
+  const perform = async (
+    action: PullRequestAction,
+    method?: PullRequestMergeMethod,
+    mergeMessage?: string,
+  ) => {
+    if (actionKey === null || reference === null || pendingRef.current.has(actionKey)) return false;
     pendingRef.current.set(actionKey, action);
     setPendingActions(new Map(pendingRef.current));
     const result = await runAction({
@@ -272,6 +276,7 @@ export function usePullRequestActionRunner({
         action,
         ...mergeHeadPin(action, headSha),
         ...(method ? { mergeMethod: method } : resolveMergeMethod ? { resolveMergeMethod } : {}),
+        ...(mergeMessage === undefined ? {} : { mergeMessage }),
       },
     });
     pendingRef.current.delete(actionKey);
@@ -286,13 +291,14 @@ export function usePullRequestActionRunner({
         ),
       });
       onFailure?.(action);
-      return;
+      return false;
     }
     toastManager.add({
       type: "success",
       title: actionSuccessLabels(changeRequestTermKind(terminology))[action],
     });
     onSuccess?.(action, result.value);
+    return true;
   };
 
   return { actionPending, pendingAction, perform };
