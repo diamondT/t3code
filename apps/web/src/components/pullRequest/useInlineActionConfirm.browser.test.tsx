@@ -97,6 +97,7 @@ it.each(["merge", "enable-auto-merge"] as const)(
         statePresentation={null}
         pendingAction={null}
         perform={perform}
+        onEditMergeMessage={null}
         resolveConflicts={null}
       />
     );

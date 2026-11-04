@@ -237,6 +237,7 @@ export class BitbucketPullRequestApi extends Context.Service<
       readonly number: number;
       readonly action: PullRequestAction;
       readonly mergeMethod?: PullRequestMergeMethod;
+      readonly mergeMessage?: string;
     }) => Effect.Effect<BitbucketPullRequest | void, BitbucketPullRequestApiError>;
 
     readonly updateChangeRequest: (input: {
@@ -800,6 +801,7 @@ export const make = Effect.gen(function* () {
               url: `${pullRequest}/merge`,
               body: JSON.stringify({
                 merge_strategy: bitbucketMergeStrategy(input.mergeMethod),
+                ...(input.mergeMessage === undefined ? {} : { message: input.mergeMessage }),
               }),
             })
             .pipe(reply);

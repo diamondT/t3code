@@ -5,6 +5,7 @@ import {
   type PullRequestAnchor,
 } from "@t3tools/shared/pullRequestAnchor";
 import { projectChangeRequestUrl } from "@t3tools/client-runtime/change-request-links";
+import { pullRequestMergeMessagePrefill } from "@t3tools/client-runtime/pull-request-editing";
 import { resolvePullRequestMergeMethod } from "@t3tools/client-runtime/pull-request-merge-method";
 import { normalizeThreadPullRequestKey } from "@t3tools/client-runtime/thread-pull-requests";
 import { useAtomValue } from "@effect/atom-react";
@@ -108,6 +109,7 @@ import {
   usePullRequestDetail,
 } from "./usePullRequestDetail";
 import { PullRequestActionsMenu } from "./PullRequestActionsMenu";
+import { PullRequestMergeMessageDialog } from "./PullRequestMergeMessageDialog";
 import {
   PullRequestApproveWorkflowsButton,
   PullRequestCheckoutMenu,
@@ -912,6 +914,7 @@ export function PullRequestDetailPanel({
     reportFailure: false,
   });
   const [pendingAction, setPendingAction] = useState<PullRequestAction | null>(null);
+  const [mergeMessageKey, setMergeMessageKey] = useState<string | null>(null);
   const actionPending = pendingAction !== null;
   const newThread = useNewThreadHandler();
   const { environments } = useEnvironments();
@@ -948,6 +951,7 @@ export function PullRequestDetailPanel({
     action: PullRequestAction,
     method?: PullRequestMergeMethod,
     updateMethod?: PullRequestUpdateMethod,
+    mergeMessage?: string,
   ) => {
     onActed?.(action, "sent");
     const result = await runAction({
@@ -957,6 +961,7 @@ export function PullRequestDetailPanel({
         action,
         ...mergeHeadPin(action, shownHeadSha),
         ...(method ? { mergeMethod: method } : {}),
+        ...(mergeMessage === undefined ? {} : { mergeMessage }),
         ...(updateMethod ? { updateMethod } : {}),
       },
     });
@@ -1011,10 +1016,11 @@ export function PullRequestDetailPanel({
     action: PullRequestAction,
     method?: PullRequestMergeMethod,
     updateMethod?: PullRequestUpdateMethod,
+    mergeMessage?: string,
   ) => {
     if (!canWriteSourceControl || pendingAction !== null) return false;
     setPendingAction(action);
-    return finishAction(action, method, updateMethod);
+    return finishAction(action, method, updateMethod, mergeMessage);
   };
 
   const performCommentAction = async (body: string, action: "close" | "reopen") => {
@@ -1482,6 +1488,9 @@ export function PullRequestDetailPanel({
     lastSelected: lastSelectedMergeMethod,
   });
   const selectedMergeMethodLabel = resolve(PULL_REQUEST_MERGE_METHOD_LABELS[selectedMergeMethod]);
+  const mergeMessagePrefill = detail && pullRequestMergeMessagePrefill(detail, selectedMergeMethod);
+  const onEditMergeMessage =
+    mergeMessagePrefill === null ? null : () => setMergeMessageKey(pullRequestKey);
   const pendingAutoMergeLabel = resolve(AUTO_MERGE_LABELS[selectedMergeMethod]);
   const conflicting = isPullRequestConflicting(detail);
   const autoMergeArmed = detail?.state === "open" && detail.autoMergeEnabled === true;
@@ -1718,6 +1727,20 @@ export function PullRequestDetailPanel({
                   }}
                 />
               ) : null}
+              {mergeMessagePrefill !== null ? (
+                <PullRequestMergeMessageDialog
+                  open={mergeMessageKey === pullRequestKey}
+                  onClose={() => setMergeMessageKey(null)}
+                  number={detail.number}
+                  baseBranch={detail.baseBranch}
+                  hostLabel={hostClient.label}
+                  term={terminology.singular}
+                  methodLabel={selectedMergeMethodLabel}
+                  prefill={mergeMessagePrefill}
+                  pending={pendingAction === "merge"}
+                  onMerge={(message) => perform("merge", selectedMergeMethod, undefined, message)}
+                />
+              ) : null}
               <PullRequestPrimaryAction
                 mergeBlockedReason={mergeBlockedReason}
                 pullRequestKey={pullRequestKey}
@@ -1730,6 +1753,7 @@ export function PullRequestDetailPanel({
                 statePresentation={statePresentation}
                 pendingAction={pendingAction}
                 perform={perform}
+                onEditMergeMessage={onEditMergeMessage}
                 resolveConflicts={resolveConflictsControl}
               />
               {checkoutControl}
@@ -1778,6 +1802,7 @@ export function PullRequestDetailPanel({
                 confirmDeleteBranch={confirmDeleteBranch}
                 pendingAction={pendingAction}
                 perform={perform}
+                onEditMergeMessage={onEditMergeMessage}
                 openOnHostText={openOnHostText}
                 copyReference={copyReference}
               />
