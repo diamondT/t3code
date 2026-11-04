@@ -502,7 +502,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             description={
               isProjectScope
                 ? gt`Pull requests in this project start with this method.`
-                : gt`Pull requests start with this method. Last selected reuses whatever you chose most recently on this device.`
+                : gt`Pull requests start with this method. Last selected uses the repository's default where the host reports one, otherwise whatever you chose most recently on this device.`
             }
             resetAction={
               settings.pullRequestMergeMethod !== null ? (

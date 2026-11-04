@@ -1,3 +1,4 @@
+import { resolvePullRequestMergeMethod } from "@t3tools/client-runtime/pull-request-merge-method";
 import {
   sourceControlClients,
   type ChangeRequestTerminology,
@@ -141,17 +142,20 @@ export function allowedMergeMethods(pr: ActionDetail) {
 }
 
 export function resolveMergeMethod(
-  pr: ActionDetail,
+  pr: ActionDetail & { readonly defaultMergeMethod?: PullRequestMergeMethod | undefined },
   selected: PullRequestMergeMethod | null,
   projectDefault: PullRequestMergeMethod | null,
   lastUsed: PullRequestMergeMethod | undefined,
 ) {
   const methods = allowedMergeMethods(pr);
-  return (
-    [selected, projectDefault, lastUsed, "squash" as const].find(
-      (method) => method != null && methods.includes(method),
-    ) ?? methods[0]
-  );
+  if (methods.length === 0) return undefined;
+  return resolvePullRequestMergeMethod({
+    allowed: methods,
+    picked: selected,
+    configuredDefault: projectDefault,
+    repositoryDefault: pr.defaultMergeMethod,
+    lastSelected: lastUsed ?? "squash",
+  });
 }
 
 export function allowedUpdateMethods(pr: ActionDetail) {
