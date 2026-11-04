@@ -258,8 +258,10 @@ export const make = Effect.gen(function* () {
             ...(checks === null
               ? {}
               : { checksState: rollupCheckStatuses(checks.map((check) => check.status)) }),
-            // Bitbucket exposes no strategy permissions; unsupported strategies fail at merge.
-            mergeCapabilities: { merge: true, squash: true, rebase: true },
+            mergeCapabilities: pullRequest.mergeCapabilities,
+            ...(pullRequest.defaultMergeMethod === undefined
+              ? {}
+              : { defaultMergeMethod: pullRequest.defaultMergeMethod }),
             viewerPermissions: bitbucketViewerPermissions({ canWrite }),
           }),
         ),
