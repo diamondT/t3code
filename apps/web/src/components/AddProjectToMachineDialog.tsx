@@ -33,7 +33,9 @@ import {
   COPIED_FILES_MAX_COUNT,
   COPYABLE_FILE_MAX_BYTES,
   addProjectToMachine,
+  filesAtDestination,
   isDefaultCopiedFile,
+  isExistingCloneFailure,
 } from "../lib/addProjectToMachine";
 import { formatBytes } from "../lib/formatBytes";
 import { seedDraftModelSelection } from "../lib/seedDraftModelSelection";
@@ -136,6 +138,29 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
   );
   const [pathOverride, setPathOverride] = useState<string | null>(null);
   const destinationPath = pathOverride ?? defaultPath;
+  const subdirectory = project
+    ? projectSubdirectory(project.repositoryIdentity?.rootPath, project.workspaceRoot)
+    : "";
+
+  // Set when the target reports the folder already holds this repository.
+  const [existingClone, setExistingClone] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly destinationPath: string;
+  } | null>(null);
+  const adopting =
+    existingClone !== null &&
+    existingClone.environmentId === target?.environmentId &&
+    existingClone.destinationPath === destinationPath.trim();
+  const canListTarget =
+    targetEnvironment?.serverConfig?.environment.capabilities.ignoredFileListing === true;
+  const destinationFiles = useEnvironmentQuery(
+    adopting && canListTarget && target
+      ? projectEnvironment.listIgnoredFiles({
+          environmentId: target.environmentId,
+          input: { cwd: destinationPath.trim() },
+        })
+      : null,
+  );
 
   const capabilities = source?.serverConfig?.environment.capabilities;
   const canListFiles = capabilities?.ignoredFileListing === true;
@@ -164,10 +189,25 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
   // Keyed by path with the file kept, so picks made under one search survive the next.
   const [selected, setSelected] = useState<ReadonlyMap<string, ProjectIgnoredFile> | null>(null);
   const selectedFiles = selected ?? defaultSelection(allIgnoredFiles.data?.files ?? []);
+  // Files already in the existing folder are only copied when the user opts in.
+  const [overwrite, setOverwrite] = useState<ReadonlyMap<string, ProjectIgnoredFile>>(
+    () => new Map(),
+  );
   const copyable = files.filter((file) => file.byteLength <= COPYABLE_FILE_MAX_BYTES);
-  const allCopyableSelected = copyable.every((file) => selectedFiles.has(file.path));
-  const atSelectionLimit = selectedFiles.size >= COPIED_FILES_MAX_COUNT;
-  const selectedBytes = [...selectedFiles.values()].reduce(
+  const candidatePaths = new Set([...copyable.map((file) => file.path), ...selectedFiles.keys()]);
+  const present: ReadonlySet<string> = adopting
+    ? filesAtDestination([...candidatePaths], subdirectory, destinationFiles.data ?? null)
+    : new Set();
+  const chosenFiles = new Map<string, ProjectIgnoredFile>();
+  for (const [path, file] of selectedFiles) {
+    if (!present.has(path)) chosenFiles.set(path, file);
+  }
+  for (const [path, file] of overwrite) {
+    if (present.has(path)) chosenFiles.set(path, file);
+  }
+  const allCopyableSelected = copyable.every((file) => chosenFiles.has(file.path));
+  const atSelectionLimit = chosenFiles.size >= COPIED_FILES_MAX_COUNT;
+  const chosenBytes = [...chosenFiles.values()].reduce(
     (total, file) => total + file.byteLength,
     0,
   );
@@ -180,20 +220,35 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
   const unavailable =
     project === null ||
     target === null ||
-    (canListFiles && allIgnoredFiles.data === null && allIgnoredFiles.error === null);
+    (canListFiles && allIgnoredFiles.data === null && allIgnoredFiles.error === null) ||
+    (adopting &&
+      canListTarget &&
+      destinationFiles.data === null &&
+      destinationFiles.error === null);
   const toggleFile = (file: ProjectIgnoredFile, checked: boolean) => {
-    const next = new Map(selectedFiles);
+    const atDestination = present.has(file.path);
+    const next = new Map(atDestination ? overwrite : selectedFiles);
     if (!checked) next.delete(file.path);
     else if (!atSelectionLimit) next.set(file.path, file);
-    setSelected(next);
+    if (atDestination) setOverwrite(next);
+    else setSelected(next);
   };
   const toggleShownFiles = () => {
-    const next = new Map(selectedFiles);
+    const nextSelected = new Map(selectedFiles);
+    const nextOverwrite = new Map(overwrite);
+    let count = chosenFiles.size;
     for (const file of copyable) {
-      if (allCopyableSelected) next.delete(file.path);
-      else if (next.size < COPIED_FILES_MAX_COUNT) next.set(file.path, file);
+      const atDestination = present.has(file.path);
+      const bucket = atDestination ? nextOverwrite : nextSelected;
+      if (allCopyableSelected) {
+        if (bucket.delete(file.path)) count -= 1;
+      } else if (!bucket.has(file.path) && count < COPIED_FILES_MAX_COUNT) {
+        bucket.set(file.path, file);
+        count += 1;
+      }
     }
-    setSelected(next);
+    setSelected(nextSelected);
+    setOverwrite(nextOverwrite);
   };
 
   // Lands the user on the new machine right away; its composer shows the clone
@@ -238,16 +293,14 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
       const projectId = await addProjectToMachine(
         {
           source: { environmentId: project.environmentId, cwd: project.workspaceRoot },
-          subdirectory: projectSubdirectory(
-            project.repositoryIdentity?.rootPath,
-            project.workspaceRoot,
-          ),
+          subdirectory,
           target: { environmentId: target.environmentId, label: target.label },
           projectId: requestedId,
           title: project.title,
           remoteUrl,
           destinationPath: destinationPath.trim(),
-          files: [...selectedFiles.keys()],
+          files: [...chosenFiles.keys()],
+          useExistingClone: adopting,
         },
         request.onReady ? { waitUntilReady: true } : undefined,
       );
@@ -261,7 +314,14 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
         }
       }
     } catch (cause) {
-      setError(thrownErrorMessage(cause, m) ?? gt`Could not start the clone.`);
+      if (isExistingCloneFailure(cause)) {
+        setExistingClone({
+          environmentId: target.environmentId,
+          destinationPath: destinationPath.trim(),
+        });
+      } else {
+        setError(thrownErrorMessage(cause, m) ?? gt`Could not start the clone.`);
+      }
       setSubmitting(false);
     }
     releaseToastHold();
@@ -308,20 +368,26 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                 </span>
               </div>
               <div className="flex w-28 flex-col items-center gap-0.5 text-muted-foreground text-xs">
-                {/* oxlint-disable-next-line t3code/no-untranslated-copy -- git command name */}
-                <span>git clone</span>
+                {adopting ? (
+                  <span>
+                    <T>existing folder</T>
+                  </span>
+                ) : (
+                  // oxlint-disable-next-line t3code/no-untranslated-copy -- git command name
+                  <span>git clone</span>
+                )}
                 <span className="flex w-full items-center">
                   <span className="h-px flex-1 bg-border" />
                   <ArrowRightIcon className="-ms-1 size-3.5" aria-hidden />
                 </span>
                 <span>
-                  {selectedFiles.size === 0
+                  {chosenFiles.size === 0
                     ? gt`no files`
                     : gt`${plural(
-                        { count: selectedFiles.size },
+                        { count: chosenFiles.size },
                         {
-                          one: part`+ ${{ count: selectedFiles.size }} file`,
-                          other: part`+ ${{ count: selectedFiles.size }} files`,
+                          one: part`+ ${{ count: chosenFiles.size }} file`,
+                          other: part`+ ${{ count: chosenFiles.size }} files`,
                         },
                       )}`}
                 </span>
@@ -417,8 +483,8 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                   {copyable.length > 0 ? (
                     <>
                       <span className="text-muted-foreground text-xs">
-                        {gt`${{ selected: selectedFiles.size }} of ${{ total: allIgnoredFiles.data?.files.length ?? 0 }}`}
-                        {selectedBytes > 0 ? ` · ${formatBytes(selectedBytes)}` : ""}
+                        {gt`${{ selected: chosenFiles.size }} of ${{ total: allIgnoredFiles.data?.files.length ?? 0 }}`}
+                        {chosenBytes > 0 ? ` · ${formatBytes(chosenBytes)}` : ""}
                       </span>
                       <Button type="button" variant="ghost" size="xs" onClick={toggleShownFiles}>
                         {allCopyableSelected
@@ -470,8 +536,15 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                       <IgnoredFileRow
                         key={file.path}
                         file={file}
-                        checked={selectedFiles.has(file.path)}
-                        disabled={atSelectionLimit && !selectedFiles.has(file.path)}
+                        atDestination={
+                          present.has(file.path)
+                            ? destinationFiles.data && !destinationFiles.data.truncated
+                              ? "present"
+                              : "unknown"
+                            : null
+                        }
+                        checked={chosenFiles.has(file.path)}
+                        disabled={atSelectionLimit && !chosenFiles.has(file.path)}
                         onCheckedChange={(checked) => toggleFile(file, checked)}
                       />
                     ))}
@@ -497,14 +570,30 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                   </p>
                 ) : null}
                 <p className="text-muted-foreground text-xs">
-                  <T>
-                    Files are copied after the clone finishes. Folders git ignores whole, like
-                    node_modules, are left out.
-                  </T>
+                  {adopting ? (
+                    <T>
+                      Files the folder already has are kept unless you check them. Folders git
+                      ignores whole, like node_modules, are left out.
+                    </T>
+                  ) : (
+                    <T>
+                      Files are copied after the clone finishes. Folders git ignores whole, like
+                      node_modules, are left out.
+                    </T>
+                  )}
                 </p>
               </div>
             ) : null}
 
+            {adopting ? (
+              <p className="text-sm">
+                <T>
+                  This folder already has a clone of{" "}
+                  <Var>{project?.repositoryIdentity?.displayName ?? gt`this repository`}</Var>. Use
+                  it instead of cloning again.
+                </T>
+              </p>
+            ) : null}
             {error ? <p className="text-destructive-foreground text-sm">{error}</p> : null}
           </DialogPanel>
           <DialogFooter>
@@ -514,9 +603,11 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
             <Button type="submit" disabled={unavailable || submitting}>
               {submitting
                 ? gt`Starting…`
-                : target
-                  ? gt`Clone to ${{ machine: target.label }}`
-                  : gt`Clone to machine`}
+                : adopting
+                  ? gt`Use existing folder`
+                  : target
+                    ? gt`Clone to ${{ machine: target.label }}`
+                    : gt`Clone to machine`}
             </Button>
           </DialogFooter>
         </form>
@@ -552,11 +643,13 @@ function defaultSelection(
 
 function IgnoredFileRow({
   file,
+  atDestination,
   checked,
   disabled,
   onCheckedChange,
 }: {
   file: ProjectIgnoredFile;
+  atDestination: "present" | "unknown" | null;
   checked: boolean;
   disabled: boolean;
   onCheckedChange: (checked: boolean) => void;
@@ -571,6 +664,15 @@ function IgnoredFileRow({
         onCheckedChange={onCheckedChange}
       />
       <span className="min-w-0 flex-1 truncate font-mono text-xs">{file.path}</span>
+      {atDestination && !tooLarge ? (
+        <span className="shrink-0 text-muted-foreground text-xs">
+          {checked
+            ? gt`Replaces the copy there`
+            : atDestination === "present"
+              ? gt`Already there`
+              : gt`May already be there`}
+        </span>
+      ) : null}
       <span className="shrink-0 text-muted-foreground text-xs tabular-nums">
         {tooLarge ? gt`Over 1 MB` : formatBytes(file.byteLength)}
       </span>

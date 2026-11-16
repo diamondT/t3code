@@ -816,6 +816,62 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
+it.effect("offers a non-empty destination only when it is a checkout of the same repository", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const destinationPath = yield* fs.makeTempDirectoryScoped({
+      prefix: "t3-source-control-existing-",
+    });
+    yield* fs.writeFileString(path.join(destinationPath, "README.md"), "mine");
+    const prepareInto = (checkout: { readonly prefix: string; readonly remotes: string }) =>
+      Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const input = { remoteUrl: CLONE_URLS.sshUrl, destinationPath };
+        const refused = yield* Effect.flip(service.prepareClone(input));
+        const allowed = yield* service
+          .prepareClone(input, { allowExistingClone: true })
+          .pipe(Effect.option);
+        return { refused, allowed };
+      }).pipe(
+        Effect.provide(
+          layer({
+            git: {
+              execute: (input) =>
+                Effect.succeed({
+                  ...processOutput(),
+                  stdout:
+                    input.args[0] === "rev-parse" ? `true\n${checkout.prefix}\n` : checkout.remotes,
+                }),
+            },
+          }),
+        ),
+      );
+
+    // An HTTPS remote is the same repository as the requested SSH URL.
+    const same = yield* prepareInto({
+      prefix: "",
+      remotes:
+        "remote.fork.url git@github.com:someone/t3code.git\nremote.origin.url https://github.com/octocat/t3code\n",
+    });
+    assert.isTrue(same.refused.existingClone);
+    assert.isTrue(same.allowed._tag === "Some" && same.allowed.value.existing);
+
+    for (const other of [
+      { prefix: "", remotes: "remote.origin.url https://github.com/octocat/other\n" },
+      {
+        prefix: "packages/t3code/",
+        remotes: "remote.origin.url https://github.com/octocat/t3code\n",
+      },
+    ]) {
+      const result = yield* prepareInto(other);
+      assert.include(result.refused.detail, "not empty");
+      assert.isUndefined(result.refused.existingClone);
+      assert.isTrue(result.allowed._tag === "None");
+    }
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect("discards only a directory git wrote to", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

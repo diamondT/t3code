@@ -55,6 +55,8 @@ export const ProjectCloneStartInput = Schema.Struct({
   remoteUrl: Schema.optional(TrimmedNonEmptyString),
   destinationPath: TrimmedNonEmptyString,
   protocol: Schema.optional(SourceControlCloneProtocol),
+  // Adopt a destination that already holds a checkout of the same repository.
+  useExistingClone: Schema.optionalKey(Schema.Boolean),
 });
 export type ProjectCloneStartInput = typeof ProjectCloneStartInput.Type;
 
@@ -63,6 +65,8 @@ export const ProjectCloneStartResult = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   remoteUrl: TrimmedNonEmptyString,
   repository: Schema.NullOr(SourceControlRepositoryInfo),
+  // No clone runs; the project is ready now.
+  reusedExisting: Schema.optionalKey(Schema.Boolean),
 });
 export type ProjectCloneStartResult = typeof ProjectCloneStartResult.Type;
 
