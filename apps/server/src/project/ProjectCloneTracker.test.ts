@@ -30,6 +30,8 @@ const startInput = {
 
 function makeHarness(options?: {
   readonly clone?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"];
+  /** The destination already holds the repository. */
+  readonly existing?: boolean;
 }) {
   const created: Array<{ projectId: ProjectId; workspaceRoot: string }> = [];
   const cloned: Array<ProjectId> = [];
@@ -44,13 +46,23 @@ function makeHarness(options?: {
   const layer = ProjectCloneTracker.layer.pipe(
     Layer.provide(
       Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
-        prepareClone: (input) =>
-          Effect.succeed({
-            destinationPath: input.destinationPath,
-            remoteUrl: input.remoteUrl ?? "",
-            cloneUrl: input.remoteUrl ?? "",
-            repository: null,
-          }),
+        prepareClone: (input, prepareOptions) =>
+          options?.existing && prepareOptions?.allowExistingClone !== true
+            ? Effect.fail(
+                new SourceControlRepositoryError({
+                  operation: "cloneRepository",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "Destination path already holds a clone of this repository.",
+                  existingClone: true,
+                }),
+              )
+            : Effect.succeed({
+                destinationPath: input.destinationPath,
+                remoteUrl: input.remoteUrl ?? "",
+                cloneUrl: input.remoteUrl ?? "",
+                repository: null,
+                existing: options?.existing === true,
+              }),
         cloneRepository:
           options?.clone ??
           ((input) =>
@@ -253,6 +265,7 @@ describe("ProjectCloneTracker", () => {
               remoteUrl: "https://github.com/octocat/t3code.git",
               cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
               repository: null,
+              existing: false,
             }),
           cloneRepository: (input) =>
             Effect.sync(() => {
@@ -391,6 +404,79 @@ describe("ProjectCloneTracker", () => {
       expect(error.message).toContain("already in progress");
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
     }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("adopts a folder that already holds the repository without cloning it", () => {
+    const harness = makeHarness({ existing: true, clone: () => Effect.die("must not clone") });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      const refused = yield* Effect.flip(tracker.start(startInput, harness.hooks));
+      expect(refused).toMatchObject({ existingClone: true });
+      expect(harness.created).toEqual([]);
+
+      const result = yield* tracker.start({ ...startInput, useExistingClone: true }, harness.hooks);
+      expect(result).toMatchObject({ projectId, reusedExisting: true });
+      expect(harness.created).toEqual([{ projectId, workspaceRoot: "/workspace/t3code" }]);
+      expect(harness.cloned).toEqual([projectId]);
+      expect(yield* tracker.get(projectId)).toBeNull();
+      yield* tracker.discard(projectId);
+      expect(harness.discarded).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("adopting opens the project that already owns the folder", () => {
+    const owner = ProjectId.make("project-owner");
+    const harness = makeHarness({ existing: true });
+    const hooks: ProjectCloneTracker.ProjectCloneHooks = {
+      ...harness.hooks,
+      createProject: (input) =>
+        Effect.fail(
+          new ProjectConflictError({
+            projectId: input.projectId,
+            workspaceRoot: input.workspaceRoot,
+            conflictingProjectId: owner,
+          }),
+        ),
+    };
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      const result = yield* tracker.start({ ...startInput, useExistingClone: true }, hooks);
+      expect(result.projectId).toBe(owner);
+      expect(harness.cloned).toEqual([owner]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("will not adopt a folder an unfinished clone is writing to", () => {
+    const harness = makeHarness();
+    // A partial checkout already has its remote, so it looks like the repository.
+    const layer = ProjectCloneTracker.layer.pipe(
+      Layer.provide(
+        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
+          prepareClone: (input, prepareOptions) =>
+            Effect.succeed({
+              destinationPath: input.destinationPath,
+              remoteUrl: input.remoteUrl ?? "",
+              cloneUrl: input.remoteUrl ?? "",
+              repository: null,
+              existing: prepareOptions?.allowExistingClone === true,
+            }),
+          cloneRepository: () => Effect.never,
+          discardClone: () => Effect.void,
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      const error = yield* Effect.flip(
+        tracker.start(
+          { ...startInput, projectId: ProjectId.make("project-2"), useExistingClone: true },
+          harness.hooks,
+        ),
+      );
+      expect(error.message).toContain("already in progress");
+      expect(harness.created).toEqual([{ projectId, workspaceRoot: "/workspace/t3code" }]);
+    }).pipe(Effect.provide(layer));
   });
 
   it.effect("does not create a project when the clone cannot be prepared", () => {

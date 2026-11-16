@@ -50,6 +50,7 @@ export class SourceControlRepositoryService extends Context.Service<
     ) => Effect.Effect<SourceControlRepositoryInfo, SourceControlRepositoryError>;
     readonly prepareClone: (
       input: SourceControlCloneRepositoryInput,
+      options?: { readonly allowExistingClone?: boolean },
     ) => Effect.Effect<SourceControlPreparedClone, SourceControlRepositoryError>;
     readonly cloneRepository: (
       input: SourceControlCloneRepositoryInput,
@@ -69,6 +70,8 @@ export interface SourceControlPreparedClone {
   readonly remoteUrl: string;
   readonly cloneUrl: string;
   readonly repository: SourceControlRepositoryInfo | null;
+  /** The destination already holds a checkout of this repository, so nothing needs cloning. */
+  readonly existing: boolean;
 }
 
 export interface SourceControlCloneOptions {
@@ -331,11 +334,11 @@ export const make = Effect.gen(function* () {
             ),
           );
         if (entries.length > 0) {
-          return yield* new SourceControlRepositoryError({
-            operation: "cloneRepository",
-            provider: SourceControlProviderKind.make("unknown"),
-            detail: "Destination path already exists and is not empty.",
-          });
+          return {
+            destinationPath: normalizedDestination,
+            parentPath: path.dirname(normalizedDestination),
+            occupied: true,
+          };
         }
       } else {
         // Skip existing parents: recursive mkdir on a Windows drive root fails with EPERM.
@@ -348,13 +351,44 @@ export const make = Effect.gen(function* () {
       return {
         destinationPath: normalizedDestination,
         parentPath: path.dirname(normalizedDestination),
-        directoryName: path.basename(normalizedDestination),
+        occupied: false,
       };
     },
   );
 
+  /** Whether `destinationPath` is the top of a checkout with a remote for `remoteUrl`'s repository. */
+  const holdsCheckoutOf = Effect.fn("SourceControlRepositoryService.holdsCheckoutOf")(function* (
+    destinationPath: string,
+    remoteUrl: string,
+  ) {
+    const location = yield* git.execute({
+      operation: "SourceControlRepositoryService.inspectDestination",
+      cwd: destinationPath,
+      args: ["rev-parse", "--is-inside-work-tree", "--show-prefix"],
+      allowNonZeroExit: true,
+    });
+    // An empty prefix means the folder is the checkout's top, not a folder inside another repository.
+    const [insideWorkTree, prefix = ""] = location.stdout.split(/\r?\n/);
+    if (location.exitCode !== 0 || insideWorkTree?.trim() !== "true" || prefix.trim() !== "") {
+      return false;
+    }
+    const remotes = yield* git.execute({
+      operation: "SourceControlRepositoryService.inspectDestination",
+      cwd: destinationPath,
+      args: ["config", "--get-regexp", "^remote\\..*\\.url$"],
+      allowNonZeroExit: true,
+    });
+    if (remotes.exitCode !== 0) return false;
+    const wanted = sourceControlDefinitions.repositoryKeyFromRemote(remoteUrl);
+    return remotes.stdout.split(/\r?\n/).some((line) => {
+      const url = line.trim().split(/\s+/)[1];
+      return url !== undefined && sourceControlDefinitions.repositoryKeyFromRemote(url) === wanted;
+    });
+  });
+
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
+    options?: { readonly allowExistingClone?: boolean },
   ) {
     const preparedDestination = yield* prepareDestination(input.destinationPath);
     let repository: SourceControlRepositoryInfo | null = null;
@@ -380,11 +414,29 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    if (preparedDestination.occupied) {
+      const existingClone = yield* holdsCheckoutOf(
+        preparedDestination.destinationPath,
+        remoteUrl,
+      ).pipe(Effect.orElseSucceed(() => false));
+      if (!existingClone || options?.allowExistingClone !== true) {
+        return yield* new SourceControlRepositoryError({
+          operation: "cloneRepository",
+          provider,
+          detail: existingClone
+            ? "Destination path already holds a clone of this repository."
+            : "Destination path already exists and is not empty.",
+          ...(existingClone ? { existingClone: true } : {}),
+        });
+      }
+    }
+
     return {
       destinationPath: preparedDestination.destinationPath,
       remoteUrl: redactRemoteUrl(remoteUrl),
       cloneUrl: remoteUrl,
       repository,
+      existing: preparedDestination.occupied,
     } satisfies SourceControlPreparedClone;
   });
 
@@ -685,8 +737,8 @@ export const make = Effect.gen(function* () {
         mapRepositoryError("lookupRepository", input.provider),
       );
     }),
-    prepareClone: Effect.fnUntraced(function* (input) {
-      return yield* prepareClone(input).pipe(
+    prepareClone: Effect.fnUntraced(function* (input, options) {
+      return yield* prepareClone(input, options).pipe(
         mapRepositoryError(
           "cloneRepository",
           input.provider ?? SourceControlProviderKind.make("unknown"),

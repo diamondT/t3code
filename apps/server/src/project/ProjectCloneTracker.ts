@@ -281,9 +281,57 @@ export const make = Effect.gen(function* () {
       return [true, next] as const;
     });
 
+  /**
+   * Registers a folder that already holds the repository. Nothing is tracked,
+   * so cancel, retry and discard can never delete the user's checkout.
+   */
+  const adopt = Effect.fn("ProjectCloneTracker.adopt")(function* (
+    input: ProjectCloneStartInput,
+    hooks: ProjectCloneHooks,
+    prepared: SourceControlRepositoryService.SourceControlPreparedClone,
+  ) {
+    // A clone that has not finished owns its folder, and its partial checkout already has the remote.
+    const claimed = Array.from((yield* Ref.get(clones)).values()).some(
+      (tracked) =>
+        tracked.input.destinationPath === prepared.destinationPath &&
+        tracked.snapshot.phase === "running",
+    );
+    if (claimed) {
+      return yield* new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider: input.provider ?? SourceControlProviderKind.make("unknown"),
+        detail: "A clone into this destination is already in progress.",
+      });
+    }
+    const projectId = yield* hooks
+      .createProject({
+        projectId: input.projectId,
+        title: input.title,
+        workspaceRoot: prepared.destinationPath,
+        createdAt: input.createdAt,
+      })
+      .pipe(
+        Effect.as(input.projectId),
+        Effect.catchTags({
+          ProjectConflictError: (conflict) => Effect.succeed(conflict.conflictingProjectId),
+        }),
+      );
+    yield* hooks.onCloned({ projectId, workspaceRoot: prepared.destinationPath });
+    return {
+      projectId,
+      cwd: prepared.destinationPath,
+      remoteUrl: prepared.remoteUrl,
+      repository: prepared.repository,
+      reusedExisting: true,
+    } satisfies ProjectCloneStartResult;
+  });
+
   const start: ProjectCloneTracker["Service"]["start"] = Effect.fn("ProjectCloneTracker.start")(
     function* (input, hooks) {
-      const prepared = yield* repositories.prepareClone(input);
+      const prepared = yield* repositories.prepareClone(input, {
+        allowExistingClone: input.useExistingClone === true,
+      });
+      if (prepared.existing) return yield* adopt(input, hooks, prepared);
       const startedAt = yield* nowIso;
       const snapshot: ProjectCloneSnapshot = {
         projectId: input.projectId,

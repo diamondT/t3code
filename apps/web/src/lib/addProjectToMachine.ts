@@ -5,12 +5,15 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { scopedProjectKey } from "@t3tools/client-runtime/environment";
-import type {
-  EnvironmentId,
-  ProjectCloneSnapshot,
-  ProjectId,
-  ScopedProjectRef,
+import {
+  type EnvironmentId,
+  type ProjectCloneSnapshot,
+  type ProjectId,
+  type ProjectListIgnoredFilesResult,
+  type ScopedProjectRef,
+  SourceControlRepositoryError,
 } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { msg, plural, part, type Msg } from "gt-react";
 import { create } from "zustand";
 
@@ -35,6 +38,31 @@ export function isDefaultCopiedFile(path: string): boolean {
   return DEFAULT_COPIED_FILE_NAME.test(name);
 }
 
+/**
+ * Paths that may already be at the destination. Anything the listing cannot
+ * rule out counts as present, so nothing is overwritten without being asked.
+ */
+export function filesAtDestination(
+  paths: ReadonlyArray<string>,
+  subdirectory: string,
+  listing: ProjectListIgnoredFilesResult | null,
+): ReadonlySet<string> {
+  if (listing === null || listing.truncated) return new Set(paths);
+  const listed = new Set(listing.files.map((file) => file.path));
+  return new Set(paths.filter((path) => listed.has(destinationPath(subdirectory, path))));
+}
+
+function destinationPath(subdirectory: string, relativePath: string) {
+  return subdirectory ? `${subdirectory}/${relativePath}` : relativePath;
+}
+
+const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
+
+/** The destination already holds this repository, so the caller can offer to use it. */
+export function isExistingCloneFailure(cause: unknown): boolean {
+  return isSourceControlRepositoryError(cause) && cause.existingClone === true;
+}
+
 export interface AddProjectToMachineInput {
   readonly source: { readonly environmentId: EnvironmentId; readonly cwd: string };
   /** Where the source project sits below its repository root, or "". */
@@ -45,6 +73,8 @@ export interface AddProjectToMachineInput {
   readonly remoteUrl: string;
   readonly destinationPath: string;
   readonly files: ReadonlyArray<string>;
+  /** Use a destination that already holds this repository instead of cloning. */
+  readonly useExistingClone: boolean;
 }
 
 function failureMessage(result: Parameters<typeof squashAtomCommandFailure>[0]): string {
@@ -152,15 +182,17 @@ export async function addProjectToMachine(
         createdAt: new Date().toISOString(),
         remoteUrl: input.remoteUrl,
         destinationPath: input.destinationPath,
+        ...(input.useExistingClone ? { useExistingClone: true } : {}),
       },
     },
     { label: "Add project to machine", reportFailure: false },
   );
   if (started._tag === "Failure") {
     setFileCopy(requestedKey, null);
-    throw new Error(failureMessage(started));
+    const error = squashAtomCommandFailure(started);
+    throw isExistingCloneFailure(error) ? error : new Error(failureMessage(started));
   }
-  // The server clones for the existing project when one already owns the empty destination.
+  // The server reuses the project that already owns the destination.
   const { projectId } = started.value;
   const targetRef = { environmentId: input.target.environmentId, projectId };
   const copyKey = scopedProjectKey(targetRef);
@@ -174,11 +206,13 @@ export async function addProjectToMachine(
   if (reads.length === 0 && !options) return projectId;
 
   const finish = async () => {
-    const clone = await waitForClone(input.target.environmentId, projectId, options !== undefined);
-    if (clone?.phase !== "done") {
-      setFileCopy(copyKey, null);
-      if (options) throw new Error(clone?.error ?? m(msg("Could not start the clone.")));
-      return;
+    if (started.value.reusedExisting !== true) {
+      const clone = await waitForClone(input.target.environmentId, projectId, options !== undefined);
+      if (clone?.phase !== "done") {
+        setFileCopy(copyKey, null);
+        if (options) throw new Error(clone?.error ?? m(msg("Could not start the clone.")));
+        return;
+      }
     }
     const failed: Array<string> = [];
     for (const read of reads) {
@@ -193,9 +227,7 @@ export async function addProjectToMachine(
           environmentId: input.target.environmentId,
           input: {
             cwd: started.value.cwd,
-            relativePath: input.subdirectory
-              ? `${input.subdirectory}/${read.relativePath}`
-              : read.relativePath,
+            relativePath: destinationPath(input.subdirectory, read.relativePath),
             contents: read.contents,
           },
         },
